@@ -1,0 +1,124 @@
+name: release
+
+# Every push to main builds a signed APK and:
+#   1. publishes it as a GitHub Release (stable link: releases/latest/download/ahl-al-quran.apk)
+#   2. sends it to the backend, so installed apps show the update message.
+#
+# The update message shows the COMMIT MESSAGE. Write it for the person using the app, in plain Arabic:
+#   good: "تحسين سرعة فتح السورة"   "إضافة صفحة الأهداف"   "تحسينات تقنية في التطبيق"
+#   bad:  "refactor Api module"     "bump okhttp"
+# (Or: Actions > release > Run workflow, and type the notes there.)
+#
+# Secrets (Settings > Secrets and variables > Actions > New repository secret):
+#   KEYSTORE_B64       the signing key (base64). KEEP THE SAME ONE FOREVER: Android refuses updates signed with another key.
+#   KEYSTORE_PASSWORD  its password
+#   RELEASE_KEY        lets this repo publish releases of the "ahl-al-quran" app on the backend (and nothing else)
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: "ملاحظات التحديث اللي هتظهر للمستخدم (فاضي = رسالة الـ commit)"
+        type: string
+        default: ""
+      force_update:
+        description: "إجبار كل المستخدمين على التحديث"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  API_URL: https://ruyati.zad-shipping.com
+  TENANT: ahl-al-quran
+  APP_ID: com.ahlalquran.app
+  APP_NAME: أهل القرآن
+  KEY_ALIAS: ahlalquran
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14"
+
+      - name: Version and notes
+        id: v
+        env:
+          INPUT_NOTES: ${{ inputs.notes }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          echo "name=1.0.$RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "code=$RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          if [ -n "$INPUT_NOTES" ]; then notes="$INPUT_NOTES"
+          else
+            # the commit message, without git trailers (Co-Authored-By: ...)
+            notes=$(git log -1 --format=%B | grep -v -E '^(Co-Authored-By|Co-authored-by|Claude-Session|Signed-off-by):' | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}')
+          fi
+          { echo "notes<<NOTES_EOF"; echo "$notes"; echo "NOTES_EOF"; } >> "$GITHUB_OUTPUT"
+
+      - name: Decode keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          [ -n "$KEYSTORE_B64" ] || { echo "::error::KEYSTORE_B64 secret missing (Settings > Secrets and variables > Actions)"; exit 1; }
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+
+      - name: Build release APK
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          VERSION_NAME: ${{ steps.v.outputs.name }}
+          VERSION_CODE: ${{ steps.v.outputs.code }}
+        run: |
+          gradle --no-daemon assembleRelease \
+            -Ptenant="$TENANT" -PappId="$APP_ID" -PappName="$APP_NAME" -PapiUrl="$API_URL" \
+            -PversionName="$VERSION_NAME" -PversionCode="$VERSION_CODE"
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/$TENANT.apk"
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$apksigner" verify --print-certs "$RUNNER_TEMP/$TENANT.apk"
+
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_NAME: ${{ steps.v.outputs.name }}
+          NOTES: ${{ steps.v.outputs.notes }}
+        run: |
+          gh release create "v$VERSION_NAME" "$RUNNER_TEMP/$TENANT.apk" \
+            --target "$GITHUB_SHA" --title "$APP_NAME $VERSION_NAME" --notes "$NOTES" --latest
+
+      - name: Publish to backend (update message in the app)
+        env:
+          RELEASE_KEY: ${{ secrets.RELEASE_KEY }}
+          VERSION_NAME: ${{ steps.v.outputs.name }}
+          VERSION_CODE: ${{ steps.v.outputs.code }}
+          FORCE: ${{ inputs.force_update && 'true' || 'false' }}
+          NOTES: ${{ steps.v.outputs.notes }}
+        run: |
+          [ -n "$RELEASE_KEY" ] || { echo "::error::RELEASE_KEY secret missing: the APK is on GitHub but installed apps will not see the update"; exit 1; }
+          curl -fsS --retry 3 --retry-all-errors --max-time 600 \
+            -X POST "$API_URL/api/v1/app-releases/publish" \
+            -H "X-Tenant: $TENANT" -H "X-Release-Key: $RELEASE_KEY" \
+            -F "tenant=$TENANT" -F "platform=android" \
+            -F "versionCode=$VERSION_CODE" -F "versionName=$VERSION_NAME" \
+            -F "forceUpdate=$FORCE" --form-string "notes=$NOTES" -F "publish=true" \
+            -F "apk=@$RUNNER_TEMP/$TENANT.apk;type=application/vnd.android.package-archive"

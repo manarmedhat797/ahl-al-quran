@@ -7,4 +7,5 @@
         <item name="android:statusBarColor">@color/brand_green</item>
     </style>
     <color name="brand_cream">#FBF8EF</color>
+    <color name="icon_bg">#E6E2EA</color>
 </resources>
